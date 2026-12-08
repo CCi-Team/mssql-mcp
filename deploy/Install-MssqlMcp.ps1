@@ -42,13 +42,33 @@ Log "config: $($cfg.server)/$($cfg.database) as $($cfg.appRole)"
 
 # 0. Claude Code must be installed and runnable by standard users (winget can leave claude.exe admin-only)
 # (resolve the package folder first: Windows PowerShell's -Recurse -Filter finds nothing under a wildcard path)
-$claudeExe = Get-ChildItem (Join-Path $env:ProgramFiles 'WinGet\Packages\Anthropic.ClaudeCode_*'), (Join-Path $env:ProgramFiles 'Microsoft\WinGet\Packages\Anthropic.ClaudeCode_*') -Directory -ErrorAction SilentlyContinue |
-    Get-ChildItem -Filter 'claude.exe' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+function Find-ClaudeExe {
+    Get-ChildItem (Join-Path $env:ProgramFiles 'WinGet\Packages\Anthropic.ClaudeCode_*'), (Join-Path $env:ProgramFiles 'Microsoft\WinGet\Packages\Anthropic.ClaudeCode_*') -Directory -ErrorAction SilentlyContinue |
+        Get-ChildItem -Filter 'claude.exe' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+}
+function Test-UsersCanRun($file) {
+    [bool]((Get-Acl $file.FullName).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
+        Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -in 'S-1-5-32-545', 'S-1-5-11', 'S-1-1-0' -and
+            ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::ExecuteFile) })
+}
+# Ninja runs scripts in parallel: if the Claude Code install script is still running (its newest log is recent and has
+# no SUCCESS/FAILED line yet), wait for it instead of failing
+function Test-ClaudeInstallRunning {
+    $log = Get-ChildItem (Join-Path $ClaudeDir 'Logs') -Filter 'ClaudeCode_*.txt' -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime | Select-Object -Last 1
+    [bool]($log -and $log.LastWriteTime -gt (Get-Date).AddMinutes(-30) -and
+        -not (Select-String -Path $log.FullName -Pattern '\| (SUCCESS|FAILED) \|' -Quiet))
+}
+$deadline = (Get-Date).AddMinutes(15)
+while ($true) {
+    $claudeExe = Find-ClaudeExe
+    if ($claudeExe -and (Test-UsersCanRun $claudeExe)) { break }
+    if (-not (Test-ClaudeInstallRunning) -or (Get-Date) -gt $deadline) { break }
+    if (-not $waitLogged) { Log 'Claude Code install script is still running; waiting for it (up to 15 min)'; $waitLogged = $true }
+    Start-Sleep -Seconds 10
+}
 if (-not $claudeExe) { Log 'FAILED: Claude Code is not installed machine-wide; run the Claude Code install script first'; exit 3 }
-$usersCanRun = (Get-Acl $claudeExe.FullName).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
-    Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -in 'S-1-5-32-545', 'S-1-5-11', 'S-1-1-0' -and
-        ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::ExecuteFile) }
-if (-not $usersCanRun) { Log "FAILED: standard users cannot run $($claudeExe.FullName); re-run the Claude Code install script (it resets the ACL)"; exit 3 }
+if (-not (Test-UsersCanRun $claudeExe)) { Log "FAILED: standard users cannot run $($claudeExe.FullName); re-run the Claude Code install script (it resets the ACL)"; exit 3 }
 
 # 1. Binaries
 $versionFile = Join-Path $AppDir 'version.txt'
